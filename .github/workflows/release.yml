@@ -1,0 +1,97 @@
+name: Release (scratch publish-path test)
+
+# Throwaway repo to exercise the ONE thing a dry-run cannot: the real tag -> publish
+# path (gh release create) + attestation-on-a-tag + the S3 self-verify gate against a
+# TAG signer identity (@refs/tags/*, not @refs/heads/main). The build is STUBBED on
+# purpose -- the 21-min Rust build is already proven twice; the publish JOB below is a
+# byte-for-byte mirror of hp-thermal's real publish job.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Stub artifact (publish-path test, not a build test)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          printf 'STUB-BINARY-%s' "${GITHUB_SHA}" > dist/hp-thermal.exe
+          echo '{"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"components":[]}' > dist/hp-thermal.cdx.json
+          ( cd dist && sha256sum hp-thermal.exe hp-thermal.cdx.json > SHA256SUMS )
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8.0.1
+        with:
+          name: dist
+          path: dist
+
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373  # v4.1.1
+        with:
+          subject-path: dist/hp-thermal.exe
+
+      - name: Attest SBOM
+        id: sbom
+        uses: actions/attest@f7c74d28b9d84cb8768d0b8ca14a4bac6ef463e6  # v4.2.0
+        with:
+          subject-path: dist/hp-thermal.exe
+          sbom-path: dist/hp-thermal.cdx.json
+
+      - name: Verify attestations before publish (offline, identity-pinned)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "::group::provenance"
+          gh attestation verify dist/hp-thermal.exe \
+            --bundle "${{ steps.provenance.outputs.bundle-path }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          echo "::endgroup::"
+          echo "::group::sbom (cyclonedx)"
+          gh attestation verify dist/hp-thermal.exe \
+            --bundle "${{ steps.sbom.outputs.bundle-path }}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --predicate-type https://cyclonedx.org/bom \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/release.yml"
+          echo "::endgroup::"
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') && inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/hp-thermal.exe dist/hp-thermal.cdx.json dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --notes "scratch publish-path test -- verify: gh attestation verify hp-thermal.exe --repo ${GITHUB_REPOSITORY}"
